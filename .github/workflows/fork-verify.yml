@@ -1,0 +1,103 @@
+# Lives only on the fork's "verify" branch; never part of any pull request.
+# quickstart: the published engine, untouched (run report).  verify: both changes together.  sandbox: 30 minutes on live Gate data.
+name: fork-verify
+on:
+  push:
+    branches: [verify]
+permissions:
+  contents: read
+jobs:
+  quickstart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: BYTEX-TRADE/bytex
+          ref: 0cc833dadc17d5e616a2109f1c7f184541184ab8
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Version
+        run: |
+          mkdir -p logs
+          { uname -a; grep PRETTY /etc/os-release; echo "sdk $(dotnet --version)"; echo "commit $(git rev-parse HEAD)"; } | tee logs/version.log
+      - name: Build
+        run: |
+          set -o pipefail
+          dotnet build 2>&1 | tee logs/build.log
+      - name: Example backtest
+        if: always()
+        run: |
+          set -o pipefail
+          dotnet run --project examples/Bytex.Examples -- backtest-ema-cross 2>&1 | tee logs/backtest.log
+      - name: Live venue check (public data)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          BYTEX_LIVE_VENUE_TESTS=1 dotnet test tests/Bytex.Adapters.Tests --filter "FullyQualifiedName~Live" 2>&1 | tee logs/live.log
+      - name: Baseline test suite
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          dotnet test 2>&1 | tee logs/test-baseline.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quickstart
+          path: logs/
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Version
+        run: |
+          mkdir -p logs
+          { echo "sdk $(dotnet --version)"; echo "commit $(git rev-parse HEAD)"; } | tee logs/version.log
+      - name: Build
+        run: |
+          set -o pipefail
+          dotnet build 2>&1 | tee logs/build.log
+      - name: Whole test suite (public API surface and shipped examples included)
+        run: |
+          set -o pipefail
+          dotnet test 2>&1 | tee logs/test-all.log
+          echo ok > logs/test-all.ok
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify
+          path: logs/
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build
+        run: |
+          mkdir -p logs plugins
+          dotnet build
+          cp examples/Bytex.Examples/bin/Debug/net10.0/Bytex.Examples.dll plugins/
+      - name: Gate sandbox, 30 minutes
+        run: |
+          set -o pipefail
+          { echo "sdk $(dotnet --version)"; echo "commit $(git rev-parse HEAD)"; echo "start $(date -u +%FT%TZ)"; } | tee logs/meta.log
+          code=0
+          timeout -s INT 2100 dotnet src/Bytex.Cli/bin/Debug/net10.0/bytex.dll --plugins ./plugins run \
+            --config examples/configs/sandbox-gate-ema-cross.json --duration 00:30:00 2>&1 | tee logs/sandbox-gate.log || code=$?
+          { echo "end $(date -u +%FT%TZ)"; echo "exit $code"; } | tee -a logs/meta.log
+          test "$code" = 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandbox
+          path: logs/
